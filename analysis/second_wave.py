@@ -137,9 +137,10 @@ def parse_create(p):
         ts, vtok, vsol, rtok, supply = struct.unpack_from("<qQQQQ", p, o)
         o += 40
         quote = None
+        mayhem = p[o + 32] if len(p) > o + 32 else None   # режим mayhem: сделки агента с комиссией 0 двигают цену иначе
         if len(p) >= o + 32 + 1 + 1 + 32:
             quote = bytes(p[o + 34:o + 66]).hex()
-        return {"vs0": vsol, "vt0": vtok, "supply": supply, "quote": quote}
+        return {"vs0": vsol, "vt0": vtok, "supply": supply, "quote": quote, "mayhem": mayhem}
     except struct.error:
         return None
 
@@ -547,6 +548,8 @@ def main(argv=None):
                     help="сделать копию data/collector.db в data/snapshots и выйти (коллектор должен быть остановлен)")
     ap.add_argument("--allow-live", action="store_true", help="разрешить анализ живой data/collector.db (не рекомендуется)")
     ap.add_argument("--k", type=int, default=-1, help="K подтверждения; -1 = посчитать по Train")
+    ap.add_argument("--token-class", choices=["all", "normal", "mayhem"], default="all",
+                    help="какие токены анализировать: обычные, режим mayhem (сделки агента с комиссией 0) или все")
     ap.add_argument("--limit-tokens", type=int, default=0, help="только первые N токенов (быстрая проверка)")
     ap.add_argument("--sol-usd", type=float, default=CFG.sol_usd)
     ap.add_argument("--position-sol", type=float, default=CFG.position_sol)
@@ -593,7 +596,9 @@ def main(argv=None):
     quotes = Counter(t["quote"] for t in tokens.values())
     main_quote = quotes.most_common(1)[0][0] if quotes else None
 
-    side, cut = split_tokens(tokens, cfg)
+    cls_want = {"all": None, "mayhem": 1, "normal": 0}[args.token_class]
+    rep.p("  Класс токенов: %s" % args.token_class)
+    side, cut = split_tokens({m: t for m, t in tokens.items() if cls_want is None or t.get("mayhem") == cls_want}, cfg)
     rep.p("  Деление по времени создания токена: Train = %d, Validation = %d токенов (полоса ±%d с у границы выброшена)"
           % (sum(1 for v in side.values() if v == "train"), sum(1 for v in side.values() if v == "val"),
              cfg.split_embargo_s))
@@ -605,6 +610,7 @@ def main(argv=None):
         for mint, rows in iter_paths(con, args.limit_tokens):
             info = tokens.get(mint)
             if (info is None or side.get(mint) != "train" or info["quote"] != main_quote
+                    or (cls_want is not None and info.get("mayhem") != cls_want)
                     or len(rows) < cfg.min_trades or overlaps(gaps, info["recv"], rows[-1][7])):
                 continue
             s0 = find_signal(info, rows, cfg)
@@ -637,6 +643,9 @@ def main(argv=None):
         if info is None:
             continue
         funnel["есть сделки"] += 1
+        if cls_want is not None and info.get("mayhem") != cls_want:
+            funnel["исключено: другой класс токенов"] += 1
+            continue
         sp = side.get(mint)
         if sp is None:
             funnel["исключено: полоса у границы Train/Validation"] += 1
@@ -651,6 +660,8 @@ def main(argv=None):
             funnel["исключено: пересекает дыру в данных"] += 1
             continue
         funnel["В АНАЛИЗЕ (допустимые токены)"] += 1
+        if info.get("mayhem"):
+            funnel["  из допущенных — режим mayhem"] += 1
         check_curve_model(rows, model)
         hz = horizon.get(info["session"], rows[-1][0])
 
@@ -713,8 +724,9 @@ def main(argv=None):
                  pc("sol_close")))
     rep.p("  Токены покупки: предсказание формулой по резервам совпало в %.2f%% из %s покупок"
           % (100 * model["buy_ok"] / max(1, model["buys"]), format(model["buys"], ",")))
-    rep.p("  Цена в бэктесте = vs/vt из резервов. Токены сходятся с резервами; расхождение по SOL к порядку событий")
-    rep.p("  не относим (токены при том же порядке сходятся) — его причина изучается отдельно (analysis/diag_d5.py).")
+    rep.p("  Цена в бэктесте = vs/vt из резервов. Токены сходятся с резервами. Расхождение по SOL сосредоточено в токенах")
+    rep.p("  режима mayhem: там сделки с комиссией 0 двигают резерв SOL в десятки раз сильнее sol_amount (см. diag_d7.py).")
+    rep.p("  К порядку событий оно не относится. Поэтому mayhem и обычные токены лучше разбирать отдельно: --token-class.")
     tok_ok = min(model["buy_tok_ok"] / max(1, model["buy_pairs"]), model["sell_tok_ok"] / max(1, model["sell_pairs"]))
     if model["pairs"] and tok_ok < 0.95:
         rep.p("  ⚠ Токены сходятся с резервами менее чем в 95% пар: результаты бэктеста считать ориентировочными.")
@@ -818,7 +830,7 @@ def main(argv=None):
 
     # --- Файлы ---
     out_dir = Path(__file__).resolve().parent / "out"
-    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M") + "_" + args.token_class
     rep.save(out_dir / ("report_%s.txt" % stamp))
     csv_path = out_dir / ("signals_%s.csv" % stamp)
     if sig_rows:

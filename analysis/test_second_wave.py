@@ -207,6 +207,18 @@ def test_collector_guard():
     assert sw.collector_running(con, now) is False                                  # убит давно: пульса нет
 
 
+def test_mayhem_flag_and_class_filter():
+    import struct
+    D = bytes([27, 114, 169, 77, 222, 235, 99, 118])
+    def st(s):
+        b = s.encode()
+        return struct.pack("<I", len(b)) + b
+    def mk_create(m):
+        return D + st("N") + st("S") + st("u") + bytes(128) + struct.pack("<qQQQQ", 1, 111, 222, 333, 10 ** 15) \
+            + bytes(32) + bytes([m, 0]) + bytes(32)
+    assert sw.parse_create(mk_create(1))["mayhem"] == 1 and sw.parse_create(mk_create(0))["mayhem"] == 0
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
