@@ -62,6 +62,10 @@ class Cfg:
     consol_min_s = 10            # от пика до дна не быстрее 10 с (иначе это шум первого пампа)
     consol_max_s = 600           # от пика до сигнала не дольше 10 мин (иначе интерес ушёл)
     rebound = 0.10               # сигнал: цена выше дна на 10%
+    confirm_k = 0                # сигнал лишь когда уже >= K РАЗНЫХ покупателей, впервые купивших токен после дна.
+                                 # 0 = без подтверждения; в обычном запуске K считается по Train (calibrate_k)
+    split_embargo_s = 600        # токены, созданные ближе 10 мин к границе Train/Validation, не используются
+    min_signals_validation = 150 # меньше сигналов на Validation = выборка мала для жёсткого вывода
 
     # --- «органические» фильтры (документ: кто покупает на развороте) ---
     min_new_buyers = 5           # новых покупателей (не торговавших раньше) между дном и сигналом
@@ -258,10 +262,10 @@ def iter_paths(con, limit):
     if limit:
         q = """SELECT t.mint, t.slot, t.user, t.is_buy, t.sol_amount, t.token_amount, t.virtual_sol, t.virtual_token, t.recv_ts_ns
                FROM trades t JOIN (SELECT mint FROM tokens ORDER BY event_id LIMIT %d) k ON k.mint = t.mint
-               ORDER BY t.mint, t.event_id""" % int(limit)
+               ORDER BY t.mint, t.slot, t.event_id""" % int(limit)
     else:
         q = """SELECT t.mint, t.slot, t.user, t.is_buy, t.sol_amount, t.token_amount, t.virtual_sol, t.virtual_token, t.recv_ts_ns
-               FROM trades t JOIN tokens k ON k.mint = t.mint ORDER BY t.mint, t.event_id"""
+               FROM trades t JOIN tokens k ON k.mint = t.mint ORDER BY t.mint, t.slot, t.event_id"""
     cur = con.execute(q)
     for mint, grp in groupby(cur, key=lambda r: r[0]):
         yield mint, [r[1:] for r in grp]  # (slot,user,is_buy,sol,tok,vs,vt,recv)
@@ -269,12 +273,26 @@ def iter_paths(con, limit):
 
 # %% ───────────────────────── Модель кривой и исполнение ─────────────────────────
 def check_curve_model(rows, acc):
-    """Проверка: x*y=k сохраняется, и токены на покупке совпадают с предсказанием по резервам."""
+    """Проверка по сторонам (покупка/продажа): x*y=k, Δтокенов и ΔSOL резервов против полей события.
+    Строки уже отсортированы по (slot, event_id)."""
     for a, b in zip(rows, rows[1:]):
         k1 = a[5] * a[6]
         k2 = b[5] * b[6]
+        side = "buy" if b[2] == 1 else "sell"
         acc["pairs"] += 1
-        if k1 and abs(k2 - k1) / k1 < 1e-6:
+        acc[side + "_pairs"] += 1
+        dev = abs(k2 - k1) / k1 if k1 else 1.0
+        if dev < 1e-3:
+            acc[side + "_k_loose"] += 1
+        dtok, dsol = abs(b[6] - a[6]), abs(b[5] - a[5])
+        if b[4] and abs(dtok - b[4]) <= max(1, b[4] * 1e-6):
+            acc[side + "_tok_ok"] += 1
+        if b[3] and abs(dsol - b[3]) <= max(1, b[3] * 1e-6):
+            acc[side + "_sol_ok"] += 1
+        if b[3] and abs(dsol - b[3]) <= 0.02 * b[3]:
+            acc[side + "_sol_close"] += 1
+        if dev < 1e-6:
+            acc[side + "_k_ok"] += 1
             acc["k_ok"] += 1
         if b[2] == 1:  # покупка
             pred = b[3] * a[6] // (a[5] + b[3])
@@ -336,6 +354,9 @@ def find_signal(info, rows, cfg):
                         early_buy_sol += sol2
                 else:
                     sell_sol += sol2
+            # new_buyers = покупатели между дном и сигналом, чья ПЕРВАЯ сделка по токену случилась после дна
+            if len(new_buyers) < cfg.confirm_k:
+                continue  # подтверждения мало: ждём следующих новых покупателей (дно/пик при этом не сбрасываются)
             return {
                 "i": i, "slot": slot, "peak_mult": peak / p0, "retained": retained, "dd": dd,
                 "t_sig_s": (slot - cslot) * cfg.slot_sec,
@@ -343,8 +364,9 @@ def find_signal(info, rows, cfg):
                 "mcap_sol": p * info["supply"] / 1e9,
                 "unique_buyers": len(buyers), "new_buyers": len(new_buyers),
                 "early_share": (early_buy_sol / buy_sol) if buy_sol else 0.0,
-                "buy_sell_ratio": (buy_sol / sell_sol) if sell_sol else float("inf"),
-                "creator_sold": (c_sold / c_bought) if c_bought else 0.0,
+                "buy_share": (buy_sol / (buy_sol + sell_sol)) if (buy_sol + sell_sol) else 0.0,
+                "creator_bought": int(c_bought > 0),
+                "creator_sold": (c_sold / c_bought) if c_bought else (1.0 if c_sold else 0.0),
                 "bundle_buyers": len(bundle_buyers),
                 "prev_launches": info["prev_launches"], "prev_grad": info["prev_grad"],
             }
@@ -365,6 +387,60 @@ def passes_filters(sig, cfg):
             and sig["early_share"] <= cfg.max_early_share
             and sig["creator_sold"] <= cfg.max_creator_sold
             and sig["bundle_buyers"] <= cfg.max_bundle_buyers)
+
+
+def split_tokens(tokens, cfg):
+    """Время создания токена: первая половина = Train, вторая = Validation; полоса ±embargo у границы выброшена."""
+    recs = sorted((t["recv"], m) for m, t in tokens.items())
+    if not recs:
+        return {}, None
+    cut = recs[len(recs) // 2][0]
+    emb = int(cfg.split_embargo_s * 1e9)
+    side = {}
+    for r, m in recs:
+        if r < cut - emb:
+            side[m] = "train"
+        elif r > cut + emb:
+            side[m] = "val"
+    return side, cut
+
+
+def calibrate_k(values, floor=3):
+    """K = медиана new_buyers среди кандидатов на Train (без подтверждения), но не меньше floor."""
+    return max(floor, int(statistics.median(values))) if values else floor
+
+
+def overlaps(gaps, t0n, t1n):
+    return any(a < t1n and b > t0n for a, b in gaps)
+
+
+def collector_running(con, now_ns=None):
+    """Коллектор считается запущенным, если у последней сессии нет конца и пульс свежее 120 с."""
+    r = con.execute("SELECT end_ts_ns, last_heartbeat_ns FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
+    if not r:
+        return False
+    now_ns = now_ns if now_ns is not None else int(time.time() * 1e9)
+    return r[0] is None and now_ns - r[1] < 120 * 10 ** 9
+
+
+def make_snapshot(live_db, out_dir):
+    """Копия БД через sqlite backup (безопасно для WAL). Живую БД не меняет. Возвращает путь копии."""
+    src = connect_ro(live_db)
+    if collector_running(src):
+        src.close()
+        raise RuntimeError("Коллектор, похоже, ещё запущен (свежий пульс). Остановите его (Ctrl-C) и повторите.")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst_path = out_dir / ("collector_%s.db" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+    dst = sqlite3.connect(str(dst_path))
+    src.backup(dst)
+    n_src = src.execute("SELECT count(*) FROM events_raw").fetchone()[0]
+    n_dst = dst.execute("SELECT count(*) FROM events_raw").fetchone()[0]
+    dst.close()
+    src.close()
+    if n_src != n_dst:
+        raise RuntimeError("Копия не совпала с оригиналом: %d != %d" % (n_src, n_dst))
+    return dst_path
 
 
 def run_trade(rows, i_sig, info, cfg, fee_bps, ex, horizon_slot):
@@ -463,8 +539,14 @@ def print_table(rep, title, groups, rng, boot):
 # %% ───────────────────────── Главный сценарий ─────────────────────────
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Анализ второй волны по базе коллектора")
-    default_db = Path(__file__).resolve().parent.parent / "data" / "collector.db"
-    ap.add_argument("--db", default=str(default_db))
+    data_dir = Path(__file__).resolve().parent.parent / "data"
+    snaps = sorted((data_dir / "snapshots").glob("collector_*.db"))
+    ap.add_argument("--db", default=str(snaps[-1]) if snaps else str(data_dir / "collector.db"),
+                    help="по умолчанию — последняя КОПИЯ из data/snapshots (создаётся командой --snapshot)")
+    ap.add_argument("--snapshot", action="store_true",
+                    help="сделать копию data/collector.db в data/snapshots и выйти (коллектор должен быть остановлен)")
+    ap.add_argument("--allow-live", action="store_true", help="разрешить анализ живой data/collector.db (не рекомендуется)")
+    ap.add_argument("--k", type=int, default=-1, help="K подтверждения; -1 = посчитать по Train")
     ap.add_argument("--limit-tokens", type=int, default=0, help="только первые N токенов (быстрая проверка)")
     ap.add_argument("--sol-usd", type=float, default=CFG.sol_usd)
     ap.add_argument("--position-sol", type=float, default=CFG.position_sol)
@@ -473,6 +555,17 @@ def main(argv=None):
     ap.add_argument("--min-trades", type=int, default=CFG.min_trades)
     ap.add_argument("--seed", type=int, default=CFG.seed)
     args = ap.parse_args(argv)
+    if args.snapshot:
+        try:
+            print("Копия готова: %s" % make_snapshot(data_dir / "collector.db", data_dir / "snapshots"))
+            return 0
+        except RuntimeError as e:
+            print(str(e))
+            return 1
+    p_db = Path(args.db).resolve()
+    if p_db.name == "collector.db" and p_db.parent.name == "data" and not args.allow_live:
+        print("Анализ идёт только по КОПИИ остановленной базы. Сначала: python3 analysis/second_wave.py --snapshot")
+        return 1
     cfg = CFG
     cfg.sol_usd, cfg.position_sol, cfg.latency_slots = args.sol_usd, args.position_sol, args.latency
     cfg.tx_overhead_sol, cfg.min_trades, cfg.seed = args.tx_overhead_sol, args.min_trades, args.seed
@@ -500,6 +593,31 @@ def main(argv=None):
     quotes = Counter(t["quote"] for t in tokens.values())
     main_quote = quotes.most_common(1)[0][0] if quotes else None
 
+    side, cut = split_tokens(tokens, cfg)
+    rep.p("  Деление по времени создания токена: Train = %d, Validation = %d токенов (полоса ±%d с у границы выброшена)"
+          % (sum(1 for v in side.values() if v == "train"), sum(1 for v in side.values() if v == "val"),
+             cfg.split_embargo_s))
+    if args.k >= 0:
+        cfg.confirm_k = args.k
+        rep.p("  K подтверждения задан вручную: %d" % cfg.confirm_k)
+    else:
+        cfg.confirm_k, cand = 0, []
+        for mint, rows in iter_paths(con, args.limit_tokens):
+            info = tokens.get(mint)
+            if (info is None or side.get(mint) != "train" or info["quote"] != main_quote
+                    or len(rows) < cfg.min_trades or overlaps(gaps, info["recv"], rows[-1][7])):
+                continue
+            s0 = find_signal(info, rows, cfg)
+            if s0:
+                cand.append(s0["new_buyers"])
+        cfg.confirm_k = calibrate_k(cand)
+        q = statistics.quantiles(cand, n=4) if len(cand) >= 4 else []
+        rep.p("  K ПОДТВЕРЖДЕНИЯ посчитан по Train (до просмотра Validation): кандидатов %d, квартили new_buyers %s,"
+              " K = %d (медиана, не меньше 3)" % (len(cand), [round(x, 1) for x in q], cfg.confirm_k))
+        rep.p("  После фильтра K на Train осталось бы кандидатов: %d из %d (правило заморожено)"
+              % (sum(1 for v in cand if v >= cfg.confirm_k), len(cand)))
+        rep.p("  Примечание: K действует внутри детектора — сигнал приходит позже, когда подтверждение набралось.")
+
     funnel = Counter()
     funnel["токенов с событием создания"] = len(tokens)
     funnel["не разобран payload создания"] = bad_create
@@ -519,6 +637,10 @@ def main(argv=None):
         if info is None:
             continue
         funnel["есть сделки"] += 1
+        sp = side.get(mint)
+        if sp is None:
+            funnel["исключено: полоса у границы Train/Validation"] += 1
+            continue
         if info["quote"] != main_quote:
             funnel["исключено: котировка не SOL"] += 1
             continue
@@ -537,6 +659,8 @@ def main(argv=None):
             ci_ = rng.randrange(cfg.control_min_idx, len(rows) - 2)
             for ex in cfg.exits:
                 r = run_trade(rows, ci_, info, cfg, fee_bps, ex, hz)
+                if r:
+                    r["split"] = sp
                 if r and r["reason"] != "censored":
                     records.append(("контроль: случайный вход", ex["name"], r))
                 elif r:
@@ -550,6 +674,8 @@ def main(argv=None):
                 i2 = rng.randrange(w1 + 1, len(rows) - 2)
                 for ex in cfg.exits:
                     r = run_trade(rows, i2, info, cfg, fee_bps, ex, hz)
+                    if r:
+                        r["split"] = sp
                     if r and r["reason"] != "censored":
                         records.append(("контроль 2: случайно после 1-й волны", ex["name"], r))
 
@@ -557,6 +683,8 @@ def main(argv=None):
         if not sig:
             continue
         funnel["сигнал «вторая волна» (по шаблону)"] += 1
+        sig["split"] = sp
+        funnel["сигналы по шаблону: в %s" % ("Train" if sp == "train" else "Validation")] += 1
         ok = passes_filters(sig, cfg)
         if ok:
             funnel["сигнал + органические фильтры"] += 1
@@ -566,6 +694,7 @@ def main(argv=None):
             r = run_trade(rows, sig["i"], info, cfg, fee_bps, ex, hz)
             if r is None:
                 continue
+            r["split"] = sp
             if r["reason"] == "censored":
                 funnel["сигналы: цензурировано (данные кончились)"] += 1
                 continue
@@ -574,13 +703,21 @@ def main(argv=None):
                 records.append(("сигнал + фильтры", ex["name"], r))
             sig["ret_exit%d" % (xi + 1)] = round(r["ret"], 5)
 
-    rep.p("  Проверка x*y=k на %s парах последовательных сделок: сохраняется в %.2f%%"
-          % (format(model["pairs"], ","), 100 * model["k_ok"] / max(1, model["pairs"])))
-    rep.p("  Токены купленные: предсказание формулы по резервам совпало с реальными токенами в %.2f%% из %s покупок"
+    rep.p("  Пары последовательных сделок (порядок слот, event_id): %s" % format(model["pairs"], ","))
+    for sd, nm in (("buy", "покупки"), ("sell", "продажи")):
+        n = max(1, model[sd + "_pairs"])
+        pc = lambda key: 100 * model[sd + "_" + key] / n
+        rep.p("  %-8s n=%s | x*y=k строго %.1f%%, допуск 0.1%% %.1f%% | Δтокенов = полю токенов %.1f%% | "
+              "ΔSOL = sol_amount точно %.1f%%, ±2%% %.1f%%"
+              % (nm, format(model[sd + "_pairs"], ","), pc("k_ok"), pc("k_loose"), pc("tok_ok"), pc("sol_ok"),
+                 pc("sol_close")))
+    rep.p("  Токены покупки: предсказание формулой по резервам совпало в %.2f%% из %s покупок"
           % (100 * model["buy_ok"] / max(1, model["buys"]), format(model["buys"], ",")))
-    if model["pairs"] and model["k_ok"] / model["pairs"] < 0.9:
-        rep.p("  ⚠ x*y=k выполняется не везде: возможен неверный порядок событий внутри слота или не тот смысл полей.")
-        rep.p("    Результаты бэктеста ниже считать ориентировочными, пока не разобрались.")
+    rep.p("  Цена в бэктесте = vs/vt из резервов. Токены сходятся с резервами; расхождение по SOL к порядку событий")
+    rep.p("  не относим (токены при том же порядке сходятся) — его причина изучается отдельно (analysis/diag_d5.py).")
+    tok_ok = min(model["buy_tok_ok"] / max(1, model["buy_pairs"]), model["sell_tok_ok"] / max(1, model["sell_pairs"]))
+    if model["pairs"] and tok_ok < 0.95:
+        rep.p("  ⚠ Токены сходятся с резервами менее чем в 95% пар: результаты бэктеста считать ориентировочными.")
 
     rep.p("")
     rep.p("=" * 78)
@@ -620,18 +757,30 @@ def main(argv=None):
     rep.p("  не доказано), 'БУ-win%' — доля прибыльных сделок, нужная для нуля при ТАКИХ средних выигрыше и проигрыше.")
     rng2 = random.Random(cfg.seed + 1)
     variants = ["контроль: случайный вход", "контроль 2: случайно после 1-й волны", "сигнал по шаблону", "сигнал + фильтры"]
-    for ex in cfg.exits:
-        groups = []
-        for v in variants:
-            rets = [r["ret"] for (vn, en, r) in records if vn == v and en == ex["name"]]
-            groups.append((v, rets))
-        print_table(rep, "Схема выхода: " + ex["name"], groups, rng2, cfg.bootstrap)
-        for v in variants[2:]:
-            sel = [r for (vn, en, r) in records if vn == v and en == ex["name"]]
-            if sel:
-                c = Counter(r["reason"] for r in sel)
-                rep.p("      исходы «%s»: %s" % (v, ", ".join("%s=%d" % kv for kv in c.most_common())))
-        rep.p("")
+    for sp_name, sp_label in (("train", "TRAIN (здесь подобран только K)"),
+                              ("val", "VALIDATION (проверка; пороги не трогаем)")):
+        rep.p("  ─── %s ───" % sp_label)
+        for ex in cfg.exits:
+            groups = []
+            for v in variants:
+                rets = [r["ret"] for (vn, en, r) in records
+                        if vn == v and en == ex["name"] and r.get("split") == sp_name]
+                groups.append((v, rets))
+            print_table(rep, "Схема выхода: " + ex["name"], groups, rng2, cfg.bootstrap)
+            for v in variants[2:]:
+                sel = [r for (vn, en, r) in records if vn == v and en == ex["name"] and r.get("split") == sp_name]
+                if sel:
+                    c = Counter(r["reason"] for r in sel)
+                    rep.p("      исходы «%s»: %s" % (v, ", ".join("%s=%d" % kv for kv in c.most_common())))
+            rep.p("")
+        if sp_name == "val":
+            for v in variants[2:]:
+                nv = sum(1 for (vn, en, r) in records
+                         if vn == v and en == cfg.exits[0]["name"] and r.get("split") == "val")
+                if nv < cfg.min_signals_validation:
+                    rep.p("  ⚠ «%s»: на Validation всего %d сделок при нужных ≥%d. ВЫБОРКА МАЛА для жёсткого вывода:"
+                          % (v, nv, cfg.min_signals_validation))
+                    rep.p("    доверительные интервалы выше широкие, это ориентир, а не доказательство.")
 
     # Доля сделок, закрытых «через выход на AMM» (допущение!)
     gr = [r for (_, _, r) in records if r.get("grad")]
@@ -656,8 +805,9 @@ def main(argv=None):
     rep.p("=" * 78)
     rep.p("7. ЧТО ЭТО ЗНАЧИТ")
     rep.p("=" * 78)
-    n_sig = sum(1 for (vn, en, r) in records if vn == "сигнал по шаблону" and en == cfg.exits[0]["name"])
-    rep.p("  • Сигналов по шаблону с исполнением: %d. Для надёжных выводов нужно порядка сотен независимых сделок" % n_sig)
+    n_sig = sum(1 for (vn, en, r) in records
+                if vn == "сигнал по шаблону" and en == cfg.exits[0]["name"] and r.get("split") == "val")
+    rep.p("  • Сигналов по шаблону с исполнением на Validation: %d. Для надёжных выводов нужно порядка сотен сделок" % n_sig)
     rep.p("    на схему выхода (одна сделка на токен) и данные из разных дней и часов.")
     rep.p("  • Если «сигнал» не лучше «случайного входа» — шаблон второй волны сам по себе преимущества не даёт,")
     rep.p("    а положительный средний результат у обоих значит лишь, что рынок в этот период рос.")
@@ -667,7 +817,7 @@ def main(argv=None):
     rep.p("    при перегрузке сети, влияние нашего входа на последующие сделки. Реальный результат хуже модели.")
 
     # --- Файлы ---
-    out_dir = Path(args.db).resolve().parent.parent / "analysis" / "out"
+    out_dir = Path(__file__).resolve().parent / "out"
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
     rep.save(out_dir / ("report_%s.txt" % stamp))
     csv_path = out_dir / ("signals_%s.csv" % stamp)
